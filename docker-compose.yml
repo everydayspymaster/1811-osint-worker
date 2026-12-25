@@ -1,0 +1,72 @@
+services:
+  core:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["core"]
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: "8080"
+      OSINT_PROFILE: render-free
+      OSINT_WORKER_TOKEN: ${OSINT_WORKER_TOKEN:-}
+      OSINT_TOOL_TIMEOUT: "12"
+      OSINT_MAX_CONCURRENCY: "3"
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  network:
+    build:
+      context: .
+      dockerfile: docker/network.Dockerfile
+    profiles: ["network"]
+    ports:
+      - "8081:8080"
+    environment:
+      PORT: "8080"
+      OSINT_PROFILE: network
+      OSINT_WORKER_TOKEN: ${OSINT_WORKER_TOKEN:-}
+    mem_limit: 1024m
+
+  social:
+    build:
+      context: .
+      dockerfile: docker/social.Dockerfile
+    profiles: ["social"]
+    ports:
+      - "8082:8081"
+    environment:
+      PORT: "8081"
+      OSINT_PROFILE: social
+      OSINT_WORKER_TOKEN: ${OSINT_WORKER_TOKEN:-}
+    mem_limit: 1024m
+
+  docs-media:
+    build:
+      context: .
+      dockerfile: docker/docs-media.Dockerfile
+    profiles: ["docs-media"]
+    ports:
+      - "8083:8082"
+    environment:
+      PORT: "8082"
+      OSINT_PROFILE: docs-media
+      OSINT_WORKER_TOKEN: ${OSINT_WORKER_TOKEN:-}
+    mem_limit: 1024m
+
+  crypto-corp:
+    build:
+      context: .
+      dockerfile: docker/crypto-corp.Dockerfile
+    profiles: ["crypto-corp"]
+    ports:
+      - "8084:8083"
+    environment:
+      PORT: "8083"
+      OSINT_PROFILE: crypto-corp
+      OSINT_WORKER_TOKEN: ${OSINT_WORKER_TOKEN:-}
+    mem_limit: 1024m

@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: 1811-osint-worker
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: OSINT_WORKER_TOKEN
+        sync: false
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      - key: OSINT_TOOL_TIMEOUT
+        value: "12"
+      - key: OSINT_MAX_CONCURRENCY
+        value: "3"

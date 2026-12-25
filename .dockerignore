@@ -1,0 +1,11 @@
+.git
+.gitignore
+__pycache__
+*.pyc
+.venv
+venv
+.env
+*.md
+TOOL_STATUS.md
+docker-compose.yml
+render.yaml

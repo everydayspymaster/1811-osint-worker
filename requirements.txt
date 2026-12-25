@@ -1,0 +1,9 @@
+fastapi==0.168.5
+uvicorn==0.58.0
+httpx==0.29.0
+dnspython==2.9.2
+phonenumbers==9.0.46
+holehe==1.61
+socialscan==2.0.1
+ignorant==1.2
+maigret==0.6.7
