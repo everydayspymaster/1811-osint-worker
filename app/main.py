@@ -14,6 +14,8 @@ from app.models import EnrichRequest
 from app.probe import capabilities_payload, live_tool_ids, probe_live_tools
 from app.runtime import execute_tool, rss_mb
 from app.tools import crypto_tools, email_tools, media_tools, network_tools, phone_tools, username_tools
+from app.tools.email_tools import preload_holehe
+from app.tools.username_tools import preload_maigret
 
 app = FastAPI(title="1811-osint-worker", version="1.0.0", docs_url=None, redoc_url=None)
 
@@ -116,6 +118,12 @@ def _dedupe(items: list[dict[str, Any]], key: str) -> list[dict[str, Any]]:
         seen.add(marker)
         out.append(item)
     return out
+
+
+@app.on_event("startup")
+async def _startup() -> None:
+    preload_holehe()
+    preload_maigret()
 
 
 @app.on_event("shutdown")

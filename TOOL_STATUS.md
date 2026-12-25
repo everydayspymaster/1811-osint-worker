@@ -17,8 +17,8 @@ These tools are installed in the root `Dockerfile` and invoked by the API.
 
 | Tool | Identifier types | How it runs |
 | --- | --- | --- |
-| holehe | email | Installed CLI/modules, JSON runner, 120+ site registration checks |
-| socialscan | email, username | Installed CLI, JSON output |
+| holehe | email | In-process modules, curated high-signal sites, 25s timeout |
+| socialscan | email, username | In-process `execute_queries`, 25s timeout |
 | gravatar | email | MD5 hash + public profile/avatar lookup |
 | openpgp | email | `keys.openpgp.org` VKS lookup |
 | github-email | email | Public GitHub user and commit search |
@@ -27,8 +27,8 @@ These tools are installed in the root `Dockerfile` and invoked by the API.
 | ignorant | phone | Amazon / Instagram / Snapchat presence |
 | phonenumbers | phone | Carrier, geocoder, timezone, line type |
 | nanpa | phone | Toll-free and VoIP NPA heuristics |
-| phone-footprint | phone | DuckDuckGo HTML public directory/scam search |
-| maigret | username | Bounded top sites, `--timeout 5` |
+| phone-footprint | phone | Bing, DuckDuckGo Lite, Local Calling Guide, Wikipedia area-code lookup |
+| maigret | username | In-process top 40 sites, `timeout=4`, `retries=0`, 25s timeout |
 | github | username | Public GitHub user API |
 | reddit | username | Public Reddit about.json |
 | keybase | username | Public Keybase lookup API |

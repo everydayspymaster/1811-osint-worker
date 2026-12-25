@@ -1,18 +1,21 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import re
 from html import unescape
 from pathlib import Path
-from urllib.parse import parse_qs, quote_plus, urlparse
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
+import httpx
 import phonenumbers
 from phonenumbers import NumberParseException, PhoneNumberType, carrier, geocoder, timezone
 
-from app.http_client import get_client
-from app.runtime import TOOL_TIMEOUT_S, python_bin, run_subprocess
+from app.runtime import TOOL_TIMEOUT_S, USER_AGENT, python_bin, run_subprocess
 from app.tools.common import edge, entity, finding, result
+
+PHONE_HTTP_TIMEOUT = httpx.Timeout(8.0, connect=8.0)
 
 TOLL_FREE_NPA = {"800", "888", "877", "866", "855", "844", "833", "822"}
 VOIP_NPA = {"500", "521", "522", "523", "524", "525", "526", "527", "528", "529", "533", "544", "566", "577", "588"}
@@ -278,43 +281,133 @@ def _parse_ddg(html: str) -> list[tuple[str, str, str]]:
     if hits:
         return hits
     for match in re.finditer(r'uddg=([^&"]+)', html):
-        href = unescape(match.group(1))
+        href = unquote(unescape(match.group(1)))
         hits.append((href, href, ""))
         if len(hits) >= 8:
             break
     return hits
 
 
+def _parse_ddg_lite(html: str) -> list[tuple[str, str, str]]:
+    if "anomaly" in html.lower() and "result-link" not in html:
+        return []
+    hits: list[tuple[str, str, str]] = []
+    for match in re.finditer(
+        r'<a[^>]*class=["\']result-link["\'][^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>'
+        r'|<a[^>]*href=["\']([^"\']+)["\'][^>]*class=["\']result-link["\'][^>]*>(.*?)</a>',
+        html,
+        re.I | re.S,
+    ):
+        href = unescape(match.group(1) or match.group(3) or "")
+        title = unescape(re.sub("<[^>]+>", "", match.group(2) or match.group(4) or "")).strip()
+        if href.startswith("//"):
+            href = "https:" + href
+        if "uddg=" in href:
+            href = unquote((parse_qs(urlparse(href).query).get("uddg") or [href])[0])
+        if title or href:
+            hits.append((title or href, href, ""))
+        if len(hits) >= 8:
+            break
+    return hits
+
+
+def _parse_localcallingguide(html: str, npa: str, nxx: str) -> list[tuple[str, str, str]]:
+    text = unescape(re.sub("<[^>]+>", " ", html))
+    text = re.sub(r"\s+", " ", text)
+    marker = f"{npa}-{nxx}"
+    if marker not in text:
+        return []
+    snippet = text[text.find(marker) : text.find(marker) + 220].strip()
+    url = f"https://localcallingguide.com/lca_prefix.php?npa={npa}&nxx={nxx}"
+    return [(f"NANPA prefix {marker}", url, snippet)]
+
+
+def _parse_wikipedia_area(html: str, npa: str) -> list[tuple[str, str, str]]:
+    title_match = re.search(r"<title>(.*?)</title>", html, re.I | re.S)
+    title = unescape(re.sub("<[^>]+>", "", title_match.group(1))).strip() if title_match else f"Area code {npa}"
+    if "Area code" not in title and npa not in title:
+        return []
+    paragraphs = re.findall(r"<p>(.*?)</p>", html, re.I | re.S)
+    snippet = ""
+    for para in paragraphs:
+        cleaned = unescape(re.sub("<[^>]+>", "", para)).strip()
+        if len(cleaned) > 40:
+            snippet = cleaned[:280]
+            break
+    url = f"https://en.wikipedia.org/wiki/Area_code_{npa}"
+    return [(title, url, snippet or f"Public Wikipedia page for area code {npa}")]
+
+
+async def _phone_get(client: httpx.AsyncClient, url: str) -> httpx.Response:
+    return await client.get(url, headers={"Accept": "text/html,application/xhtml+xml"})
+
+
 async def phone_footprint(query: str, kind: str) -> dict:
     parsed = parse_phone(query)
     e164 = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
-    international = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.INTERNATIONAL)
-    national = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.NATIONAL)
-    digits = re.sub(r"\D", "", e164)
     national_digits = str(parsed.national_number)
-    queries = [
-        national_digits,
-        f"{national_digits} scam OR fraud OR spam OR robocall",
-    ]
-    client = get_client()
+    npa = national_digits[:3] if parsed.country_code == 1 and len(national_digits) >= 6 else ""
+    nxx = national_digits[3:6] if npa else ""
     findings = []
     entities = [entity(f"phone:{e164}", "phone", e164, "phone-footprint", "medium")]
     edges = []
     hits = 0
-    for q in queries:
-        url = f"https://html.duckduckgo.com/html/?q={quote_plus(q)}"
-        resp = await client.get(url, headers={"Accept": "text/html"})
-        rows = _parse_ddg(resp.text) if resp.status_code in {200, 202} else []
-        if not rows:
-            bing = f"https://www.bing.com/search?q={quote_plus(q)}"
-            bing_resp = await client.get(bing, headers={"Accept": "text/html"})
-            if bing_resp.status_code != 200:
-                raise RuntimeError(
-                    f"DuckDuckGo HTML HTTP {resp.status_code}; Bing HTTP {bing_resp.status_code}"
-                )
-            rows = _parse_bing(bing_resp.text)
-            url = bing
+    errors: list[str] = []
+    sources_ok = 0
+
+    lookups: list[tuple[str, str, str]] = [
+        ("bing", f"https://www.bing.com/search?q={quote_plus(national_digits)}", national_digits),
+        ("ddg-lite", f"https://lite.duckduckgo.com/lite/?q={quote_plus(national_digits)}", national_digits),
+    ]
+    if npa and nxx:
+        lookups.append(
+            (
+                "localcallingguide",
+                f"https://localcallingguide.com/lca_prefix.php?npa={npa}&nxx={nxx}",
+                f"{npa}-{nxx}",
+            )
+        )
+        lookups.append(("wikipedia", f"https://en.wikipedia.org/wiki/Area_code_{npa}", npa))
+
+    async with httpx.AsyncClient(
+        timeout=PHONE_HTTP_TIMEOUT,
+        follow_redirects=True,
+        headers={"User-Agent": USER_AGENT, "Accept": "*/*"},
+    ) as client:
+
+        async def _fetch(name: str, url: str) -> tuple[str, str, httpx.Response | Exception]:
+            try:
+                return name, url, await _phone_get(client, url)
+            except Exception as exc:  # noqa: BLE001 - source isolation
+                return name, url, exc
+
+        fetched = await asyncio.gather(*(_fetch(name, url) for name, url, _ in lookups))
+
+    query_by_name = {name: q for name, _, q in lookups}
+    seen_urls: set[str] = set()
+    for name, url, payload in fetched:
+        if isinstance(payload, Exception):
+            errors.append(f"{name} {type(payload).__name__}")
+            continue
+        if payload.status_code not in {200, 202}:
+            errors.append(f"{name} HTTP {payload.status_code}")
+            continue
+        sources_ok += 1
+        html = payload.text
+        if name == "bing":
+            rows = _parse_bing(html)
+        elif name == "ddg-lite":
+            rows = _parse_ddg_lite(html) or _parse_ddg(html)
+        elif name == "localcallingguide":
+            rows = _parse_localcallingguide(html, npa, nxx)
+        else:
+            rows = _parse_wikipedia_area(html, npa)
+        q = query_by_name.get(name) or national_digits
         for title, href, snippet in rows:
+            marker = href or title
+            if marker in seen_urls:
+                continue
+            seen_urls.add(marker)
             hits += 1
             scammy = bool(re.search(r"scam|fraud|spam|robocall|complaint", f"{title} {snippet}", re.I))
             findings.append(
@@ -323,29 +416,35 @@ async def phone_footprint(query: str, kind: str) -> dict:
                     "phone",
                     title or href,
                     snippet or q,
-                    url=href,
+                    url=href or url,
                     severity="warning" if scammy else "info",
                 )
             )
             if href.startswith("http"):
                 eid = f"url:{href}"
-                entities.append(entity(eid, "url", title or href, "phone-footprint", "low", query=q))
+                entities.append(entity(eid, "url", title or href, "phone-footprint", "low", query=q, lookup=name))
                 edges.append(edge(f"phone:{e164}", eid, "mentioned_on", "phone-footprint"))
+
+    if sources_ok == 0:
+        raise RuntimeError("phone footprint lookups failed: " + "; ".join(errors[:4]))
     if hits == 0:
         findings.append(
             finding(
                 "phone-footprint",
                 "phone",
                 "No public web hits parsed",
-                f"Searched public HTML results for {e164}",
-                url=f"https://html.duckduckgo.com/html/?q={quote_plus(e164)}",
+                f"Searched Bing, DuckDuckGo Lite, and public NANPA pages for {e164}",
+                url=f"https://www.bing.com/search?q={quote_plus(national_digits)}",
                 severity="info",
             )
         )
+    source_note = f"{sources_ok} source(s) reached"
+    if errors:
+        source_note += f", {len(errors)} source error(s)"
     return result(
         entities=entities,
         edges=edges,
         findings=findings,
         hitCount=hits,
-        summary=f"public web footprint: {hits} parsed result(s)",
+        summary=f"public web footprint: {hits} parsed result(s) from {source_note}",
     )

@@ -10,9 +10,18 @@ from pathlib import Path
 from typing import Any
 
 TOOL_TIMEOUT_S = float(os.environ.get("OSINT_TOOL_TIMEOUT", "12"))
+TOOL_TIMEOUTS = {
+    "holehe": float(os.environ.get("OSINT_HOLEHE_TIMEOUT", "25")),
+    "socialscan": float(os.environ.get("OSINT_SOCIALSCAN_TIMEOUT", "25")),
+    "maigret": float(os.environ.get("OSINT_MAIGRET_TIMEOUT", "25")),
+}
 MAX_CONCURRENCY = int(os.environ.get("OSINT_MAX_CONCURRENCY", "3"))
 SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENCY)
 HEAVY_LOCK = asyncio.Semaphore(1)
+
+
+def tool_timeout(name: str) -> float:
+    return TOOL_TIMEOUTS.get(name, TOOL_TIMEOUT_S)
 
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -93,12 +102,13 @@ async def execute_tool(name: str, query: str, kind: str, fn: ToolFn, heavy: bool
         "summary": "",
     }
     lock = HEAVY_LOCK if heavy else None
+    timeout_s = tool_timeout(name)
     try:
         async with SEMAPHORE:
             if lock is not None:
                 await lock.acquire()
             try:
-                result = await asyncio.wait_for(fn(query, kind), timeout=TOOL_TIMEOUT_S)
+                result = await asyncio.wait_for(fn(query, kind), timeout=timeout_s)
             finally:
                 if lock is not None:
                     lock.release()
@@ -123,7 +133,7 @@ async def execute_tool(name: str, query: str, kind: str, fn: ToolFn, heavy: bool
             "status": "timeout",
             "durationMs": duration,
             "hitCount": 0,
-            "summary": f"Timed out after {int(TOOL_TIMEOUT_S)}s",
+            "summary": f"Timed out after {int(timeout_s)}s",
             "entities": [],
             "edges": [],
             "findings": [],

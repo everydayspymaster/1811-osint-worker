@@ -11,9 +11,9 @@ The service accepts an email, phone, username, domain, IP, URL, or crypto addres
 - Health check: `GET /health`
 - Auth: `Authorization: Bearer $OSINT_WORKER_TOKEN` on `POST /api/enrich` and `POST /enrich` when the env var is set
 - Public: `GET /health`, `GET /capabilities`
-- Per-tool timeout: 12 seconds
-- Concurrency: `asyncio.Semaphore(3)`, one heavy CLI at a time
-- Process target: peak RSS under 420 MB
+- Per-tool timeout: 12 seconds, with 25 seconds for in-process `holehe`, `socialscan`, and `maigret`
+- Concurrency: `asyncio.Semaphore(3)`, one heavy scanner at a time
+- Process target: peak RSS under 380 MB on Render Free
 
 Deploy from this repo with the included `render.yaml` Blueprint. Set `OSINT_WORKER_TOKEN` in the Render dashboard.
 
@@ -39,11 +39,11 @@ Response fields: `query`, `type`, `executedAt`, `entities`, `edges`, `findings`,
 
 ## Live tools on Render Free
 
-Email: `holehe`, `socialscan`, Gravatar, OpenPGP (`keys.openpgp.org`), GitHub email search, `dnspython` MX/SPF/DMARC/TXT, disposable-domain detection.
+Email: in-process `holehe` (curated high-signal modules) and `socialscan`, Gravatar, OpenPGP (`keys.openpgp.org`), GitHub email search, `dnspython` MX/SPF/DMARC/TXT, disposable-domain detection.
 
-Phone: `ignorant`, `phonenumbers`, NANPA/toll-free/VoIP heuristics, DuckDuckGo HTML public footprint.
+Phone: `ignorant`, `phonenumbers`, NANPA/toll-free/VoIP heuristics, public footprint via Bing, DuckDuckGo Lite, Local Calling Guide, and Wikipedia area-code pages.
 
-Username: `maigret` in bounded mode (`--timeout 5`, top sites) plus GitHub, Reddit, Keybase, Hacker News, GitLab, PyPI, npm, Medium, Mastodon, Gravatar.
+Username: `maigret` in-process against the top 40 sites (`timeout=4`, `retries=0`) plus GitHub, Reddit, Keybase, Hacker News, GitLab, PyPI, npm, Medium, Mastodon, Gravatar.
 
 Domain / IP / URL: `dnspython`, RDAP, `crt.sh`, HTTP/TLS inspection via `httpx`, ASN/GeoIP, lookalike heuristics.
 

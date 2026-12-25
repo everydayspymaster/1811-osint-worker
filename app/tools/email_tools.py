@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
-import json
-import os
-import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import quote
+
+import httpx
+from holehe.core import get_functions, import_submodules, launch_module
+from socialscan.util import execute_queries
 
 from app.dns_lookup import resolve_records
 from app.http_client import get_client
-from app.runtime import TOOL_TIMEOUT_S, python_bin, resolve_bin, run_subprocess
+from app.runtime import USER_AGENT
 from app.tools.common import edge, entity, finding, result
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,21 +31,97 @@ def _load_disposable() -> set[str]:
 
 DISPOSABLE = _load_disposable()
 
+# Real holehe 1.61 module names only. High-signal investigator sites first.
+HOLEHE_CURATED = [
+    "google",
+    "amazon",
+    "instagram",
+    "twitter",
+    "github",
+    "gravatar",
+    "adobe",
+    "spotify",
+    "snapchat",
+    "pinterest",
+    "venmo",
+    "discord",
+    "tumblr",
+    "wordpress",
+    "protonmail",
+    "office365",
+    "lastpass",
+    "nike",
+    "ebay",
+    "firefox",
+    "yahoo",
+    "imgur",
+    "soundcloud",
+    "flickr",
+    "patreon",
+    "docker",
+    "replit",
+    "aboutme",
+    "strava",
+    "garmin",
+    "eventbrite",
+    "hubspot",
+    "archive",
+    "codecademy",
+    "codepen",
+    "freelancer",
+    "myspace",
+    "quora",
+    "evernote",
+    "zoho",
+    "atlassian",
+    "buymeacoffee",
+    "wattpad",
+    "vsco",
+    "bitmoji",
+    "lastfm",
+    "xing",
+    "samsung",
+    "mail_ru",
+]
+
+_HOLEHE_FUNCS: list | None = None
+
+
+def preload_holehe() -> list:
+    global _HOLEHE_FUNCS
+    if _HOLEHE_FUNCS is None:
+        modules = import_submodules("holehe.modules")
+        functions = get_functions(modules, SimpleNamespace(nopasswordrecovery=False))
+        by_name = {fn.__name__: fn for fn in functions}
+        selected = [by_name[name] for name in HOLEHE_CURATED if name in by_name]
+        if not selected:
+            raise RuntimeError("holehe modules failed to load")
+        _HOLEHE_FUNCS = selected
+    return _HOLEHE_FUNCS
+
 
 def email_domain(query: str) -> str:
     return query.strip().rsplit("@", 1)[-1].lower()
 
 
 async def holehe_check(query: str, kind: str) -> dict:
-    script = str(Path(__file__).resolve().parents[1] / "cli" / "holehe_json.py")
-    code, stdout, stderr = await run_subprocess(
-        [python_bin(), script, query],
-        timeout=max(1.0, TOOL_TIMEOUT_S - 0.4),
-    )
-    if code != 0:
-        raise RuntimeError(stderr.strip() or f"holehe exited {code}")
-    payload = json.loads(stdout or "{}")
-    rows = payload.get("results") or []
+    websites = preload_holehe()
+    rows: list[dict] = []
+    semaphore = asyncio.Semaphore(25)
+    timeout = httpx.Timeout(6.0)
+    limits = httpx.Limits(max_connections=25, max_keepalive_connections=12)
+    async with httpx.AsyncClient(
+        timeout=timeout,
+        limits=limits,
+        follow_redirects=True,
+        headers={"User-Agent": USER_AGENT},
+    ) as client:
+
+        async def _run(website) -> None:
+            async with semaphore:
+                await launch_module(website, query, client, rows)
+
+        await asyncio.gather(*(_run(website) for website in websites))
     findings = []
     entities = []
     edges = []
@@ -76,7 +155,7 @@ async def holehe_check(query: str, kind: str) -> dict:
                     severity="signal",
                 )
             )
-    modules = int(payload.get("modules") or len(rows))
+    modules = len(websites)
     return result(
         entities=entities,
         edges=edges,
@@ -87,37 +166,20 @@ async def holehe_check(query: str, kind: str) -> dict:
 
 
 async def socialscan_check(query: str, kind: str) -> dict:
-    with tempfile.TemporaryDirectory() as tmp:
-        out_path = os.path.join(tmp, "socialscan.json")
-        socialscan_bin = resolve_bin("socialscan")
-        if not socialscan_bin:
-            raise RuntimeError("socialscan binary is not installed")
-        code, stdout, stderr = await run_subprocess(
-            [socialscan_bin, "--json", out_path, query],
-            timeout=max(1.0, TOOL_TIMEOUT_S - 0.4),
-            cwd=tmp,
-        )
-        if not os.path.exists(out_path):
-            raise RuntimeError(stderr.strip() or stdout.strip() or f"socialscan exited {code}")
-        payload = json.loads(Path(out_path).read_text(encoding="utf-8"))
-    rows = payload.get(query) or payload.get(query.lower()) or []
-    if not rows and isinstance(payload, dict):
-        for value in payload.values():
-            if isinstance(value, list):
-                rows = value
-                break
+    responses = await execute_queries([query], proxy_list=[])
     findings = []
     entities = []
     edges = []
     hits = 0
     errors = 0
-    for row in rows:
-        platform = str(row.get("platform") or "platform")
-        success = str(row.get("success")).lower() == "true"
-        available = str(row.get("available")).lower() == "true"
-        valid = str(row.get("valid")).lower() == "true"
-        link = str(row.get("link") or "")
-        message = str(row.get("message") or "")
+    for row in responses:
+        platform_obj = getattr(row.platform, "value", row.platform)
+        platform = str(getattr(platform_obj, "__name__", None) or row.platform or "platform")
+        success = bool(row.success)
+        available = bool(row.available)
+        valid = bool(row.valid)
+        link = str(row.link or "")
+        message = str(row.message or "")
         if not success:
             errors += 1
             continue
@@ -143,7 +205,7 @@ async def socialscan_check(query: str, kind: str) -> dict:
         edges=edges,
         findings=findings,
         hitCount=hits,
-        summary=f"socialscan {hits} in-use, {errors} platform error(s), {len(rows)} queried",
+        summary=f"socialscan {hits} in-use, {errors} platform error(s), {len(responses)} queried",
     )
 
 

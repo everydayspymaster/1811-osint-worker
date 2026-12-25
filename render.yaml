@@ -11,5 +11,11 @@ services:
         value: "1"
       - key: OSINT_TOOL_TIMEOUT
         value: "12"
+      - key: OSINT_HOLEHE_TIMEOUT
+        value: "25"
+      - key: OSINT_SOCIALSCAN_TIMEOUT
+        value: "25"
+      - key: OSINT_MAIGRET_TIMEOUT
+        value: "25"
       - key: OSINT_MAX_CONCURRENCY
         value: "3"

@@ -1,58 +1,68 @@
 from __future__ import annotations
 
-import json
+import logging
+import os
 import re
-import tempfile
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from maigret.checking import maigret as maigret_search
+from maigret.sites import MaigretDatabase
+
 from app.http_client import get_client
-from app.runtime import TOOL_TIMEOUT_S, resolve_bin, run_subprocess
 from app.tools.common import edge, entity, finding, result
+
+MAIGRET_TOP_SITES = 40
+_MAIGRET_SITES: dict | None = None
+
+
+def preload_maigret() -> dict:
+    global _MAIGRET_SITES
+    if _MAIGRET_SITES is None:
+        import maigret as maigret_pkg
+
+        db_path = os.path.join(os.path.dirname(maigret_pkg.__file__), "resources", "data.json")
+        db = MaigretDatabase().load_from_path(db_path)
+        ranked = db.ranked_sites_dict(top=MAIGRET_TOP_SITES, disabled=False)
+        sites = dict(list(ranked.items())[:MAIGRET_TOP_SITES])
+        if not sites:
+            raise RuntimeError("maigret site database failed to load")
+        _MAIGRET_SITES = sites
+    return _MAIGRET_SITES
+
+
+def _maigret_status(row: dict) -> str:
+    status = (row or {}).get("status")
+    if status is None:
+        return ""
+    inner = getattr(status, "status", status)
+    value = getattr(inner, "value", inner)
+    return str(value)
 
 
 async def maigret_check(query: str, kind: str) -> dict:
-    maigret_bin = resolve_bin("maigret")
-    if not maigret_bin:
-        raise RuntimeError("maigret binary is not installed")
-    with tempfile.TemporaryDirectory() as tmp:
-        args = [
-            maigret_bin,
-            query,
-            "--timeout",
-            "5",
-            "--top-sites",
-            "25",
-            "--no-recursion",
-            "--no-extracting",
-            "--no-color",
-            "--no-progressbar",
-            "--no-autoupdate",
-            "-J",
-            "simple",
-            "--folderoutput",
-            tmp,
-        ]
-        code, stdout, stderr = await run_subprocess(
-            args,
-            timeout=max(1.0, TOOL_TIMEOUT_S - 0.4),
-            cwd=tmp,
-        )
-        reports = list(Path(tmp).glob("report_*_simple.json"))
-        payload = {}
-        if reports:
-            payload = json.loads(reports[0].read_text(encoding="utf-8"))
-        elif code != 0:
-            raise RuntimeError((stderr or stdout or f"maigret exited {code}")[:300])
+    sites = preload_maigret()
+    logger = logging.getLogger("maigret")
+    logger.setLevel(logging.ERROR)
+    payload = await maigret_search(
+        query,
+        sites,
+        logger,
+        timeout=4,
+        retries=0,
+        max_connections=20,
+        no_progressbar=True,
+        is_parsing_enabled=False,
+        dns_resolver="async",
+    )
     findings = []
     entities = []
     edges = []
     hits = 0
     for site, row in (payload or {}).items():
-        status = ((row or {}).get("status") or {}).get("status")
-        url = (row or {}).get("url_user") or ((row or {}).get("status") or {}).get("url") or ""
+        status = _maigret_status(row or {})
+        url = (row or {}).get("url_user") or ""
         if status != "Claimed":
             continue
         hits += 1
@@ -62,25 +72,12 @@ async def maigret_check(query: str, kind: str) -> dict:
         findings.append(
             finding("maigret", "username", f"{site} profile found", url, url=url, severity="signal")
         )
-    if hits == 0:
-        for match in re.finditer(r"\[\+\]\s+([^:]+):\s+(\S+)", stdout + "\n" + stderr):
-            site = match.group(1).strip()
-            url = match.group(2).strip()
-            if site.upper().startswith("MAIGRET"):
-                continue
-            hits += 1
-            eid = f"account:{site.lower()}:{query.lower()}"
-            entities.append(entity(eid, "account", f"{site}/{query}", "maigret", "medium", url=url))
-            edges.append(edge(f"username:{query.lower()}", eid, "profile", "maigret"))
-            findings.append(
-                finding("maigret", "username", f"{site} profile found", url, url=url, severity="signal")
-            )
     return result(
         entities=entities,
         edges=edges,
         findings=findings,
         hitCount=hits,
-        summary=f"maigret bounded top-site scan, {hits} found",
+        summary=f"maigret checked {len(sites)} top sites, {hits} found",
     )
 
 
